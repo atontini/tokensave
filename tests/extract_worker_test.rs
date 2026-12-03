@@ -95,3 +95,69 @@ fn extract_worker_subcommand_is_hidden_from_help() {
         "extract-worker must be hidden from --help output, got:\n{combined}"
     );
 }
+
+#[cfg(feature = "wasm-parser-experiment")]
+#[test]
+fn invalid_wasm_grammar_falls_back_to_native_extraction() {
+    let temporary = tempfile::tempdir().expect("create isolated test workspace");
+    let grammar = temporary.path().join("invalid.wasm");
+    std::fs::write(&grammar, b"not a wasm module").expect("write invalid grammar");
+
+    check_wasm_fallback(temporary.path(), &grammar, "WASM Rust parser unavailable");
+}
+
+#[cfg(all(unix, feature = "wasm-parser-experiment"))]
+#[test]
+fn blocked_wasm_worker_is_replaced_with_native_worker() {
+    let temporary = tempfile::tempdir().expect("create isolated test workspace");
+    let grammar = temporary.path().join("blocked.wasm");
+    let status = Command::new("mkfifo")
+        .arg(&grammar)
+        .status()
+        .expect("create FIFO to stall the worker before loading the grammar");
+    assert!(status.success());
+
+    check_wasm_fallback(temporary.path(), &grammar, "retrying with a native worker");
+}
+
+#[cfg(feature = "wasm-parser-experiment")]
+fn check_wasm_fallback(root: &std::path::Path, grammar: &std::path::Path, diagnostic: &str) {
+    let home = root.join("home");
+    let project = root.join("project");
+    let config = home.join(".tokensave");
+    std::fs::create_dir_all(&config).expect("create isolated configuration directory");
+    std::fs::create_dir(&project).expect("create test project");
+    std::fs::write(
+        config.join("config.toml"),
+        "upload_enabled = false\nextraction_timeout_secs = 1\n",
+    )
+    .expect("write watchdog timeout and disable reporting");
+    std::fs::write(project.join("main.rs"), "fn main() {}\n").expect("write Rust fixture");
+
+    let output = Command::new(worker_bin())
+        .args(["init", "--no-git-hook", "--cpu-usage", "low"])
+        .arg(&project)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("TOKENSAVE_UPDATE_CHECK", "false")
+        .env("TOKENSAVE_SKIP_AGENT_MAINTENANCE", "1")
+        .env_remove("TOKENSAVE_DISABLE_SUBPROCESS")
+        .env("TOKENSAVE_WASM_RUST_GRAMMAR", grammar)
+        .output()
+        .expect("index Rust fixture");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(diagnostic), "{stderr}");
+
+    let indexed = Command::new(worker_bin())
+        .args(["tool", "search", "main"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("TOKENSAVE_UPDATE_CHECK", "false")
+        .env("TOKENSAVE_SKIP_AGENT_MAINTENANCE", "1")
+        .output()
+        .expect("search native fallback output");
+    assert!(indexed.status.success());
+    assert!(String::from_utf8_lossy(&indexed.stdout).contains("main.rs"));
+}

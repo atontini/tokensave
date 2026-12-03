@@ -114,6 +114,9 @@ fn worker_main() -> io::Result<()> {
         return Err(io::Error::other("worker token mismatch"));
     }
 
+    #[cfg(feature = "wasm-parser-experiment")]
+    crate::extraction::wasm_parser::enable_in_worker();
+
     let registry = LanguageRegistry::new();
     loop {
         let req: ExtractRequest = match read_message(&mut reader) {
@@ -186,6 +189,8 @@ struct WorkerHandle {
     stdin: Option<BufWriter<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     child: Child,
+    #[cfg(feature = "wasm-parser-experiment")]
+    wasm_requested: bool,
 }
 
 impl Drop for WorkerHandle {
@@ -205,7 +210,7 @@ impl WorkerPool {
         let token = generate_token()?;
         let mut workers = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
-            workers.push(spawn_worker(&self_path, &token)?);
+            workers.push(spawn_worker(&self_path, &token, true)?);
         }
         Ok(Self {
             workers,
@@ -352,6 +357,25 @@ fn worker_thread<F>(
         };
 
         let outcome = round_trip_with_timeout(&mut worker, &req, per_file_timeout);
+        #[cfg(feature = "wasm-parser-experiment")]
+        let outcome = if worker.wasm_requested
+            && !matches!(&outcome, RoundTripOutcome::Ok(_))
+            && !crate::cancel::is_requested()
+        {
+            // A trapped or stuck WASM worker may also have failed in host
+            // code. Reap it and retry once in a native worker.
+            let _ = worker.child.kill();
+            match spawn_worker(&self_path, &token, false) {
+                Ok(replacement) => {
+                    worker = replacement;
+                    eprintln!("[tokensave] WASM worker failed; retrying with a native worker");
+                    round_trip_with_timeout(&mut worker, &req, per_file_timeout)
+                }
+                Err(error) => RoundTripOutcome::Err(error),
+            }
+        } else {
+            outcome
+        };
         use crate::debug_log::{event, Level};
         let (level, status) = match &outcome {
             RoundTripOutcome::Ok(response) if response.data.is_some() => {
@@ -361,6 +385,10 @@ fn worker_thread<F>(
             RoundTripOutcome::Timeout => (Level::Warn, "timeout"),
             RoundTripOutcome::Err(_) => (Level::Warn, "worker_error"),
         };
+        #[cfg(feature = "wasm-parser-experiment")]
+        if crate::cancel::is_requested() {
+            break;
+        }
         event(
             level,
             "index",
@@ -402,7 +430,7 @@ fn worker_thread<F>(
                     ));
                 // The worker subprocess was killed by the watchdog. Respawn so
                 // the next file gets a fresh process.
-                match spawn_worker(&self_path, &token) {
+                match spawn_worker(&self_path, &token, true) {
                     Ok(new_worker) => worker = new_worker,
                     Err(e) => {
                         eprintln!(
@@ -420,7 +448,7 @@ fn worker_thread<F>(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push((file_path, format!("extractor crashed ({e})")));
                 // Old `worker` is dropped here, reaping the dead child.
-                match spawn_worker(&self_path, &token) {
+                match spawn_worker(&self_path, &token, true) {
                     Ok(new_worker) => worker = new_worker,
                     Err(e) => {
                         eprintln!(
@@ -469,6 +497,8 @@ fn round_trip_with_timeout(
         ..
     } = *worker;
 
+    #[cfg(feature = "wasm-parser-experiment")]
+    let wasm_requested = worker.wasm_requested;
     let timed_out = AtomicBool::new(false);
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
 
@@ -483,7 +513,15 @@ fn round_trip_with_timeout(
             // (child already exited) is fine — we just won't have a clean
             // way to distinguish "crashed at exactly the wrong moment" from
             // "timed out", and that's OK; both cases get respawned.
-            if cancel_rx.recv_timeout(timeout).is_err() {
+            #[cfg(feature = "wasm-parser-experiment")]
+            let interrupted = if wasm_requested {
+                wasm_worker_interrupted(&cancel_rx, timeout)
+            } else {
+                cancel_rx.recv_timeout(timeout).is_err()
+            };
+            #[cfg(not(feature = "wasm-parser-experiment"))]
+            let interrupted = cancel_rx.recv_timeout(timeout).is_err();
+            if interrupted {
                 timed_out.store(true, Ordering::SeqCst);
                 let _ = child.kill();
             }
@@ -503,9 +541,44 @@ fn round_trip_with_timeout(
     }
 }
 
-fn spawn_worker(self_path: &Path, token: &[u8; TOKEN_LEN]) -> io::Result<WorkerHandle> {
+#[cfg(feature = "wasm-parser-experiment")]
+fn wasm_worker_interrupted(cancel_rx: &std::sync::mpsc::Receiver<()>, timeout: Duration) -> bool {
+    use crate::extraction::wasm_parser::CANCELLATION_POLL;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+
+    let start = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if crate::cancel::is_requested() || remaining.is_zero() {
+            return true;
+        }
+        match cancel_rx.recv_timeout(remaining.min(CANCELLATION_POLL)) {
+            Ok(()) => return false,
+            Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn spawn_worker(
+    self_path: &Path,
+    token: &[u8; TOKEN_LEN],
+    allow_wasm: bool,
+) -> io::Result<WorkerHandle> {
     let token_hex = hex::encode(token);
-    let mut child = Command::new(self_path)
+    let mut command = Command::new(self_path);
+    #[cfg(feature = "wasm-parser-experiment")]
+    let wasm_requested = {
+        use crate::extraction::wasm_parser::RUST_GRAMMAR_ENV;
+        if !allow_wasm {
+            command.env_remove(RUST_GRAMMAR_ENV);
+        }
+        allow_wasm && std::env::var_os(RUST_GRAMMAR_ENV).is_some()
+    };
+    #[cfg(not(feature = "wasm-parser-experiment"))]
+    let _ = allow_wasm;
+    let mut child = command
         .arg(WORKER_SUBCOMMAND)
         .env(TOKEN_ENV_VAR, token_hex)
         .stdin(Stdio::piped())
@@ -530,6 +603,8 @@ fn spawn_worker(self_path: &Path, token: &[u8; TOKEN_LEN]) -> io::Result<WorkerH
         stdin: Some(stdin),
         stdout,
         child,
+        #[cfg(feature = "wasm-parser-experiment")]
+        wasm_requested,
     })
 }
 

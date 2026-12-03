@@ -14,6 +14,8 @@ mod svelte_extractor;
 pub(crate) mod swift_constants;
 mod swift_extractor;
 mod typescript_extractor;
+#[cfg(feature = "wasm-parser-experiment")]
+pub(crate) mod wasm_parser;
 
 pub mod complexity;
 pub mod ts_provider;

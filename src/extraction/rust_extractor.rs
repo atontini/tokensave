@@ -134,6 +134,11 @@ impl RustExtractor {
 
     /// Parse source code into a tree-sitter AST.
     fn parse_source(source: &str) -> Result<Tree, String> {
+        #[cfg(feature = "wasm-parser-experiment")]
+        if let Some(tree) = super::wasm_parser::parse_rust(source) {
+            return Ok(tree);
+        }
+
         let mut parser = Parser::new();
         let language = crate::extraction::ts_provider::language("rust");
         parser

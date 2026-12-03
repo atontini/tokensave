@@ -152,6 +152,22 @@ The worker is a hidden `extract-worker` subcommand authenticated against the par
 
 Edit primitives (`tokensave_str_replace`, `tokensave_insert_at`, etc.) still run in-process: they target one file at a time where subprocess overhead would dominate, and an extractor crash there is immediately visible to the agent.
 
+### Experimental WASM Rust grammar
+
+Build with `--features wasm-parser-experiment` and set
+`TOKENSAVE_WASM_RUST_GRAMMAR` to the absolute path of the published
+`tree-sitter-rust.wasm` asset from
+[tree-sitter-rust v0.24.2](https://github.com/tree-sitter/tree-sitter-rust/releases/tag/v0.24.2).
+The experiment loads the verified module on demand inside extraction
+workers and reuses it within each worker. Rust uses the native grammar
+when validation or WASM parsing fails. A crashed or timed-out experimental
+worker can retry its current request in a native worker.
+
+The native worker watchdog still enforces the extraction timeout. This
+prototype keeps the worker process and IPC for isolation. Other languages
+use their existing native extractors. The feature is off by default. See
+the [evaluation](../WASM-PARSER-EVALUATION.md) for reproduction and results.
+
 ## Custom source extensions
 
 Map extensions to an enabled extractor in `.tokensave/config.json`:
